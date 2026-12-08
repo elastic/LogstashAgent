@@ -1,4 +1,4 @@
-## [0.5.5] - Unreleased: Agent API authentication, validate path traversal fix
+## [0.5.5] - Agent API authentication, validate path traversal fix - 12/08/2026
 
 ### Security
 
@@ -11,6 +11,10 @@
 ### Changed
 
 - `docker/docker-compose.yml` no longer defaults `LOGSTASHUI_AGENT_CSR_SECRET` to `logstashui-compose-dev`, and it adds `LOGSTASH_AGENT_API_KEY`. The healthcheck now tries HTTPS first.
+
+### Fixed
+
+- Controller-triggered upgrades of managed and simulate instances now check, restart and health-check that instance's own unit (`managed-agent@<n>` or `simulate-agent@<n>`), not the packaged `logstash-agent` service. Before spawning the upgrade, the controller writes a one-time record of which instance asked, and passes its ID with a new hidden `--_caller-id` flag. If the record doesn't match a registered instance, the upgrade stops with an error instead of touching the wrong service.
 
 ### Upgrade notes
 
