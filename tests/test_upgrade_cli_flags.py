@@ -213,6 +213,47 @@ options:
                   without rollback
 """
 
+_HELP_80_PY312 = """\
+usage: main.py upgrade [-h] [--version VERSION] [--yes] [--replace-ctl]
+                       [--force] [--ignore-errors]
+
+options:
+  -h, --help         show this help message and exit
+  --version VERSION  Version to upgrade to (e.g., 0.1.4)
+  --yes              Skip the upgrade confirmation prompt
+  --replace-ctl      Regenerate the on-disk logstash-agent-ctl
+  --force            Force the upgrade; skip the confirmation prompt
+  --ignore-errors    Ignore upgrade errors and proceed without rollback
+"""
+
+_HELP_40_PY312 = """\
+usage: main.py upgrade [-h]
+                       [--version VERSION]
+                       [--yes]
+                       [--replace-ctl]
+                       [--force]
+                       [--ignore-errors]
+
+options:
+  -h, --help      show this help
+                  message and exit
+  --version VERSION
+                  Version to upgrade
+                  to (e.g., 0.1.4)
+  --yes           Skip the upgrade
+                  confirmation prompt
+  --replace-ctl   Regenerate the on-
+                  disk logstash-agent-
+                  ctl
+  --force         Force the upgrade;
+                  skip the
+                  confirmation prompt
+  --ignore-errors
+                  Ignore upgrade
+                  errors and proceed
+                  without rollback
+"""
+
 _EPOCH = 1700000000
 _CALLER_ID = "cli-id"
 
@@ -291,7 +332,12 @@ def _assert_run_contract(kwargs):
 
 def test_upgrade_help_hides_detach_flags():
     # acceptance #1
-    for columns, expected in ((80, _HELP_80), (40, _HELP_40)):
+    expected_pair = (
+        ((80, _HELP_80), (40, _HELP_40))
+        if sys.version_info >= (3, 14)
+        else ((80, _HELP_80_PY312), (40, _HELP_40_PY312))
+    )
+    for columns, expected in expected_pair:
         code, out = _upgrade_help(columns)
         assert code == 0, out
         assert out == expected
