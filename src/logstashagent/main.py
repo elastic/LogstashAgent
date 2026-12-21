@@ -3341,6 +3341,28 @@ async def validate_logstash_config(request: Request):
         )
 
 
+@router.post("/decision-release/poke")
+async def poke_decision_release_endpoint(request: Request):
+    """Accept a best-effort release-seq poke and wake the single-flight sync worker."""
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON payload")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected JSON object")
+    seq = body.get("release_seq")
+    if not isinstance(seq, int) or isinstance(seq, bool) or seq <= 0:
+        raise HTTPException(status_code=400, detail="release_seq must be a positive integer")
+
+    from logstashagent import decision_bundle
+
+    decision_bundle.trigger_decision_release_sync(seq)
+    return JSONResponse(
+        status_code=202,
+        content={"accepted": True, "release_seq": seq},
+    )
+
+
 app.include_router(router)
 
 

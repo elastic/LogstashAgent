@@ -1798,6 +1798,19 @@ def build_pipelines_state(settings_path):
         return {}
 
 
+_DEFERRED_PIPELINES_TLS = threading.local()
+
+
+def _set_last_deferred_pipelines(names: list[str]) -> None:
+    _DEFERRED_PIPELINES_TLS.names = list(names)
+
+
+def pop_deferred_pipelines() -> list[str]:
+    names = list(getattr(_DEFERRED_PIPELINES_TLS, 'names', []) or [])
+    _DEFERRED_PIPELINES_TLS.names = []
+    return names
+
+
 def update_pipelines(settings_path, pipeline_changes):
     """
     Apply pipeline set/delete directives from the server.
@@ -1819,6 +1832,9 @@ def update_pipelines(settings_path, pipeline_changes):
     try:
         import os
         import yaml
+        from . import decision_bundle
+
+        _set_last_deferred_pipelines([])
 
         if settings_path:
             settings_path = settings_path.replace('\\', '/')
@@ -1828,12 +1844,37 @@ def update_pipelines(settings_path, pipeline_changes):
         conf_d_path = settings_path + 'conf.d/'
         pipelines_yml_path = settings_path + 'pipelines.yml'
 
-        pipelines_to_set = pipeline_changes.get('set', {})
+        raw_pipelines_to_set = pipeline_changes.get('set', {})
         pipelines_to_delete = pipeline_changes.get('delete', [])
 
-        logger.info(f"Pipeline update: {len(pipelines_to_set)} to set, {len(pipelines_to_delete)} to delete")
+        bundles_root = decision_bundle.resolve_bundles_root(settings_path)
+        deferred_names: list[str] = []
+        pipelines_to_set: dict = {}
+        for pname, pdata in raw_pipelines_to_set.items():
+            if not pdata.get('no_input', False):
+                ok_eng, missing_eids = decision_bundle.check_pipeline_engines_installed(
+                    pdata.get('lscl', ''),
+                    bundles_root=bundles_root,
+                )
+                if not ok_eng:
+                    logger.warning(
+                        "Deferring pipeline '%s': decision engine(s) %s not yet installed under %s",
+                        pname,
+                        missing_eids,
+                        bundles_root,
+                    )
+                    deferred_names.append(pname)
+                    continue
+            pipelines_to_set[pname] = pdata
+
+        _set_last_deferred_pipelines(deferred_names)
+
+        logger.info(f"Pipeline update: {len(pipelines_to_set)} to set, {len(pipelines_to_delete)} to delete" + (f" ({len(deferred_names)} deferred)" if deferred_names else ""))
 
         if not pipelines_to_set and not pipelines_to_delete:
+            if deferred_names:
+                logger.info("All requested pipeline changes deferred until decision engine installs")
+                return False
             logger.info("No pipeline changes to apply")
             return False
 
@@ -2139,6 +2180,7 @@ def _apply_merged_plan(settings_path, plan, policy_res, snmp_res):
     ks_ok = True
     pl_ok = True
     aborted = bool((policy_res or {}).get('aborted'))
+    deferred_pipelines: list[str] = []
 
     # Do not apply keystore/pipelines after an aborted config rollout.
     # Restore the runtime snapshot first (existing rollback branch below).
@@ -2155,6 +2197,7 @@ def _apply_merged_plan(settings_path, plan, policy_res, snmp_res):
         if pl_has:
             logger.info(f"Merged pipeline apply: {len(pl['set'])} set, {len(pl['delete'])} delete")
             pl_ok = update_pipelines(settings_path, pl)
+            deferred_pipelines = pop_deferred_pipelines()
             if not pl_ok:
                 logger.error("Merged pipeline apply failed")
 
@@ -2251,6 +2294,8 @@ def _apply_merged_plan(settings_path, plan, policy_res, snmp_res):
             policy_failed.append('keystore update failed')
         if pl_has and not pl_ok:
             policy_failed.append('pipelines update failed')
+        if deferred_pipelines:
+            policy_failed.append(f"decision engine not installed (deferred: {','.join(deferred_pipelines)})")
         if restart_failed:
             policy_failed.append('logstash restart failed')
         if upgrade_rolled_back:
@@ -2258,9 +2303,9 @@ def _apply_merged_plan(settings_path, plan, policy_res, snmp_res):
 
         policy_files_updated = policy_res.get('files_updated', False)
 
-        # Bump revision unless the rollout aborted or a policy change failed to
-        # apply (mirrors the legacy standalone get_config_changes semantics).
-        if (not aborted) and not (policy_files_updated and policy_failed):
+        # Bump revision unless the rollout aborted, a pipeline was deferred, or
+        # a policy change failed to apply.
+        if (not aborted) and (not deferred_pipelines) and not (policy_files_updated and policy_failed):
             server_revision = policy_res.get('current_revision')
             if server_revision is not None:
                 agent_state.update_state('revision_number', server_revision)
@@ -2616,7 +2661,13 @@ def get_config_changes(server_settings_path=None, server_logs_path=None, server_
                         logger.info("Pipeline changes detected")
                         if update_pipelines(settings_path, pipeline_changes):
                             files_updated = True
+                            deferred = pop_deferred_pipelines()
+                            if deferred:
+                                failed_operations.append(
+                                    f"decision engine not installed (deferred: {','.join(deferred)})"
+                                )
                         else:
+                            pop_deferred_pipelines()
                             logger.error("Failed to update pipelines - aborting rollout")
                             failed_operations.append('pipelines update failed')
                             rollout_aborted = True
@@ -3281,6 +3332,16 @@ def check_in():
         if callback_ip:
             status_blob['callback_ip'] = callback_ip
 
+        decision_report = {}
+        try:
+            from . import decision_bundle
+
+            decision_report = decision_bundle.reconcile_decision_status(
+                settings_path=state.get('settings_path')
+            )
+        except Exception as e:
+            logger.debug("Decision release status reconcile skipped: %s", e)
+
         check_in_data = {
             'connection_id': connection_id,
             'revision_number': state.get('revision_number', 0),
@@ -3293,6 +3354,7 @@ def check_in():
             },
             # Lets the UI detect a missing/stale inbound key and re-deliver it
             'inbound_api_key_sha256': inbound_key_fingerprint(state.get('inbound_api_key')),
+            'decision_release': decision_report,
         }
         if callback_host:
             check_in_data['host'] = callback_host
@@ -3365,6 +3427,28 @@ def check_in():
                     logger.info("Agent server certificate issued/renewed on check-in")
             except Exception as e:
                 logger.warning("Could not persist server certificate from check-in: %s", e)
+
+            # Pin signing key (only if unpinned) and pull/install any newer release
+            # BEFORE applying pipeline changes so newly referenced engine_id dirs exist.
+            try:
+                from . import decision_bundle
+
+                decision_bundle.maybe_pin_signing_key_from_checkin(api_key, result)
+                target_seq = result.get('target_decision_release_seq')
+                target_digest8 = result.get('target_decision_release_digest8')
+                highest_seq = int((agent_state.get_state() or {}).get('decision_highest_accepted_seq') or 0)
+                if (
+                    target_seq is not None
+                    and int(target_seq) > highest_seq
+                    and decision_bundle.get_pinned_signing_key()
+                ):
+                    decision_bundle.sync_decision_release(
+                        int(target_seq),
+                        digest8=target_digest8,
+                        settings_path=result.get('settings_path') or state.get('settings_path'),
+                    )
+            except Exception as e:
+                logger.warning("Decision release check-in sync failed: %s", e)
 
             # Decide what's dirty from the cheap check-in response (Phase 2):
             #   - policy: revision number differs
