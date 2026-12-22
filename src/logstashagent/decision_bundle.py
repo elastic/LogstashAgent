@@ -61,6 +61,13 @@ _RELEASE_DIR_RE = re.compile(r"^release_(\d+)_([0-9a-f]{8})$")
 _LSCL_ENGINE_REF_RE = re.compile(r"/engine/([0-9a-f]{12})/(?:snapshot_route|actions)\.rb")
 _LSCL_PIPELINE_ID_RE = re.compile(r'"pipeline_id"\s*=>\s*"([^"]+)"')
 
+# status/ is written by Logstash and read by the agent: owner + group only, setgid.
+STATUS_DIR_MODE = 0o2770
+_STATUS_STATES = frozenset({"live", "pending", "failed", "no_release"})
+_MAX_STATUS_FILE_BYTES = 64 * 1024
+_MAX_STATUS_INT = 2**53 - 1
+_MAX_STATUS_ERROR_CHARS = 500
+
 _IN_PROC_SYNC_LOCK = threading.Lock()
 _POKE_STATE_LOCK = threading.Lock()
 _POKE_TARGET_SEQ: int | None = None
@@ -217,6 +224,27 @@ def _fsync_dir(dir_path: Path) -> None:
         pass
 
 
+def _secure_status_dir(status_dir: Path) -> None:
+    """Make ``status/`` writable by owner + group only (setgid so files keep the group).
+
+    The agent unit and Logstash both run as ``logstash:logstash``, so owner/group access is
+    enough. When the agent runs as root, hand the directory's group to ``logstash`` so the
+    Logstash user can still write its status files.
+    """
+    from .encryption import _logstash_uid_gid  # lazy: encryption imports agent_state
+
+    ids = _logstash_uid_gid()
+    if ids is not None:
+        try:
+            os.chown(status_dir, -1, ids[1])
+        except OSError as exc:
+            logger.warning("Could not set group of %s to logstash: %s", status_dir, exc)
+    try:
+        os.chmod(status_dir, STATUS_DIR_MODE)
+    except OSError as exc:
+        logger.warning("Could not chmod %s to %o: %s", status_dir, STATUS_DIR_MODE, exc)
+
+
 def _ensure_bundles_layout(bundles_root: Path) -> None:
     bundles_root.mkdir(parents=True, exist_ok=True)
     os.chmod(bundles_root, 0o755)
@@ -224,10 +252,7 @@ def _ensure_bundles_layout(bundles_root: Path) -> None:
     os.chmod(bundles_root / "engine", 0o755)
     status_dir = bundles_root / "status"
     status_dir.mkdir(parents=True, exist_ok=True)
-    try:
-        os.chmod(status_dir, 0o777)
-    except OSError:
-        pass
+    _secure_status_dir(status_dir)
 
 
 @contextmanager
@@ -829,6 +854,67 @@ def _build_status_payload(
     return payload
 
 
+def _status_int(data: dict[str, Any], key: str, *, minimum: int) -> int | None:
+    value = data.get(key)
+    if value is None:
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or not (minimum <= value <= _MAX_STATUS_INT):
+        raise ValueError(f"{key}={value!r} is not an integer in [{minimum}, 2^53)")
+    return value
+
+
+def _read_status_file(root: Path, pipeline_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Return ``(status, None)``, ``(None, None)`` when absent, or ``(None, reason)`` when invalid.
+
+    Status files are written by the Logstash user, so nothing in them is trusted: every field
+    is type- and range-checked and ``target`` must name an existing ``release_*`` directory.
+    Numbers read here are informational only and never move the anti-replay watermark.
+    """
+    if not pipeline_id or "/" in pipeline_id or "\x00" in pipeline_id or pipeline_id.startswith("."):
+        return None, f"unsafe pipeline id {pipeline_id!r}"
+    st_path = root / "status" / f"{pipeline_id}.json"
+    if not (st_path.is_symlink() or st_path.exists()):
+        return None, None
+    try:
+        if st_path.is_symlink() or not st_path.is_file():
+            raise ValueError("not a regular file")
+        with open(st_path, "rb") as fh:
+            raw = fh.read(_MAX_STATUS_FILE_BYTES + 1)
+        if len(raw) > _MAX_STATUS_FILE_BYTES:
+            raise ValueError(f"larger than {_MAX_STATUS_FILE_BYTES} bytes")
+        data = json.loads(raw.decode("utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("not a JSON object")
+        pid = data.get("pipeline_id")
+        if pid is not None and pid != pipeline_id:
+            raise ValueError(f"pipeline_id {pid!r} does not match file name")
+        state_name = data.get("state")
+        if state_name not in _STATUS_STATES:
+            raise ValueError(f"unknown state {state_name!r}")
+        target = data.get("target")
+        if target is not None or state_name != "no_release":
+            if not isinstance(target, str) or not _RELEASE_DIR_RE.match(target):
+                raise ValueError(f"target {target!r} is not a release directory name")
+            target_dir = root / target
+            if target_dir.is_symlink() or not target_dir.is_dir():
+                raise ValueError(f"target {target!r} does not exist under bundles root")
+        error = data.get("error")
+        if error is not None and not isinstance(error, str):
+            raise ValueError("error is not a string")
+        return {
+            "pipeline_id": pipeline_id,
+            "state": state_name,
+            "target": target,
+            "live_seq": _status_int(data, "live_seq", minimum=1),
+            "pending_seq": _status_int(data, "pending_seq", minimum=1),
+            "failed_seq": _status_int(data, "failed_seq", minimum=1),
+            "live_since_ms": _status_int(data, "live_since_ms", minimum=0),
+            "error": error[:_MAX_STATUS_ERROR_CHARS] if error else None,
+        }, None
+    except (OSError, ValueError) as exc:  # JSONDecodeError and UnicodeDecodeError are ValueErrors
+        return None, str(exc)[:_MAX_STATUS_ERROR_CHARS]
+
+
 def reconcile_decision_status(
     bundles_root: Path | None = None,
     *,
@@ -836,11 +922,17 @@ def reconcile_decision_status(
 ) -> dict[str, Any]:
     """Read Logstash status files for managed decision pipelines and handle fallback.
 
-    - ``live``: record ``decision_last_live_target`` and ``live_seq``.
-    - ``pending``: report ``pending`` and leave ``current`` alone.
-    - ``failed``: FIRST record ``decision_highest_accepted_seq = max(recorded, failed_seq)``,
-      then restore ``current`` to ``decision_last_live_target`` (or remove ``current`` if
-      the first release ever failed), and report ``failed``.
+    A status file applies only to the release it names: its ``target`` must be the
+    directory ``current`` points to now. Anything else is stale (written before the latest
+    install or revert) and is reported as ``pending`` without acting on it. Invalid status
+    files are reported and ignored. Status numbers never move the anti-replay watermark;
+    only seqs the agent verified and installed (signed manifests) do.
+
+    - ``live`` on ``current`` from every managed pipeline: record ``decision_last_live_target``.
+    - ``failed`` on ``current``: restore ``current`` to ``decision_last_live_target`` (or remove
+      ``current`` if no release was ever live) and report ``failed``. The failed seq is already
+      at or below the watermark, so the next higher seq is still accepted.
+    - No ``current``: report the agent's own record of the last failed release, else ``no_release``.
     - No running decision pipeline: report ``accepted`` (never ``live`` from symlink alone)
       if ``current`` is set, else ``no_release``.
     """
@@ -858,121 +950,79 @@ def _reconcile_decision_status_locked(
     current_seq = _manifest_seq_for_target(root, current_target)
     pinned = get_pinned_signing_key()
     if pinned and current_target:
+        # Covers a crash between the symlink swap and the watermark write in activation.
         signed_cur_seq = _current_signed_seq_if_valid(root, pinned)
         if signed_cur_seq is not None:
             recorded = int((agent_state.get_state() or {}).get("decision_highest_accepted_seq") or 0)
             if signed_cur_seq > recorded:
                 agent_state.update_state("decision_highest_accepted_seq", signed_cur_seq)
 
+    def _accepted_or_none() -> dict[str, Any]:
+        if current_target:
+            return _build_status_payload(
+                state_name="accepted",
+                target=current_target,
+                live_seq=None,
+                accepted_seq=current_seq,
+            )
+        return _build_status_payload(state_name="no_release")
+
     managed = discover_managed_decision_pipelines(settings_path)
     if not managed:
-        if current_target:
-            return _build_status_payload(
-                state_name="accepted",
-                target=current_target,
-                live_seq=None,
-                accepted_seq=current_seq,
-            )
-        return _build_status_payload(state_name="no_release")
+        return _accepted_or_none()
 
-    status_dir = root / "status"
-    statuses: dict[str, dict[str, Any]] = {}
+    applies: list[dict[str, Any]] = []   # status names the release current points to
+    stale: list[dict[str, Any]] = []     # status names some other (older/reverted) release
+    invalid: list[str] = []
+    missing: list[str] = []
     for pid in sorted(managed.keys()):
-        st_path = status_dir / f"{pid}.json"
-        if not st_path.is_file():
-            continue
-        try:
-            data = json.loads(st_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                statuses[pid] = data
-        except Exception as exc:
-            logger.warning("Could not parse decision status file %s: %s", st_path, exc)
+        st, reason = _read_status_file(root, pid)
+        if reason is not None:
+            logger.warning("Ignoring invalid decision status file for pipeline %s: %s", pid, reason)
+            invalid.append(f"invalid status file for pipeline {pid}: {reason}")
+        elif st is None:
+            missing.append(pid)
+        elif current_target is not None and st["target"] == current_target:
+            applies.append(st)
+        else:
+            stale.append(st)
 
-    if not statuses:
-        if current_target:
-            return _build_status_payload(
-                state_name="accepted",
-                target=current_target,
-                live_seq=None,
-                accepted_seq=current_seq,
-            )
-        return _build_status_payload(state_name="no_release")
+    if not applies and not stale and not invalid:
+        return _accepted_or_none()
 
     state_snap = agent_state.get_state() or {}
     last_live_target = state_snap.get("decision_last_live_target")
     last_live_seq = state_snap.get("decision_last_live_seq")
+    last_failed_target = state_snap.get("decision_last_failed_target")
 
-    # Match on target (directory name), not seq alone
-    failed_reports = []
-    pending_reports = []
-    live_matching = []
-    unmatched_live = []
+    # No release linked: nothing to apply a report to. Report the agent's own record.
+    if current_target is None:
+        if last_failed_target:
+            err = next(
+                (st["error"] for st in stale if st["target"] == last_failed_target and st["state"] == "failed" and st["error"]),
+                None,
+            )
+            return _build_status_payload(
+                state_name="failed",
+                target=str(last_failed_target),
+                live_seq=last_live_seq,
+                failed_seq=_manifest_seq_for_target(root, str(last_failed_target)),
+                error=err or "decision release rejected by Logstash",
+            )
+        return _build_status_payload(state_name="no_release", error=invalid[0] if invalid else None)
 
-    for pid in sorted(managed.keys()):
-        st = statuses.get(pid)
-        if st is None:
-            # A managed decision pipeline hasn't written status yet
-            if current_target:
-                pending_reports.append({"pipeline_id": pid, "pending_seq": current_seq, "error": "waiting for pipeline status"})
-            continue
-        st_state = str(st.get("state") or "")
-        st_target = st.get("target")
-        if current_target is None:
-            if st_state == "failed":
-                failed_reports.append(st)
-            elif st_state == "live":
-                live_matching.append(st)
-            continue
-
-        if st_target == current_target:
-            if st_state == "failed":
-                failed_reports.append(st)
-            elif st_state == "pending":
-                pending_reports.append(st)
-            elif st_state == "live":
-                live_matching.append(st)
-            else:
-                pending_reports.append(st)
-        else:
-            # Pipeline status file still reflects an older or just-reverted target
-            if st_state == "failed" and (
-                st.get("failed_seq") == current_seq
-                or st_target == state_snap.get("decision_last_failed_target")
-            ):
-                failed_reports.append(st)
-            elif st_state == "live" and st_target:
-                unmatched_live.append(st)
-                pending_reports.append(
-                    {
-                        "pipeline_id": pid,
-                        "pending_seq": current_seq,
-                        "live_seq": st.get("live_seq"),
-                        "error": None,
-                    }
-                )
-            else:
-                pending_reports.append(
-                    {
-                        "pipeline_id": pid,
-                        "pending_seq": current_seq,
-                        "live_seq": st.get("live_seq"),
-                        "error": st.get("error"),
-                    }
-                )
-
-    # 1. Any failure on current target triggers immediate rollback of current symlink
+    # 1. Any failure reported for the release current points to: revert current.
+    # Logstash refusing `current` while starting up (no earlier release to fall back to) reports
+    # no_release with failed_seq set and target == current. That is a failure of current too.
+    failed_reports = [
+        st for st in applies
+        if st["state"] == "failed" or (st["state"] == "no_release" and st.get("failed_seq") is not None)
+    ]
     if failed_reports:
-        first_fail = failed_reports[0]
-        failed_seq = first_fail.get("failed_seq") or current_seq
-        failed_target = first_fail.get("target") or current_target
-        err_msg = first_fail.get("error") or "decision release rejected by Logstash"
-        recorded = int((agent_state.get_state() or {}).get("decision_highest_accepted_seq") or 0)
-        if failed_seq is not None and int(failed_seq) > recorded:
-            # Record BEFORE reverting current so a crash cannot replay the bad release
-            agent_state.update_state("decision_highest_accepted_seq", int(failed_seq))
-        if failed_target:
-            agent_state.update_state("decision_last_failed_target", str(failed_target))
-
+        err_msg = failed_reports[0]["error"] or "decision release rejected by Logstash"
+        # current_seq is already <= decision_highest_accepted_seq (recorded at install, or
+        # above from the signed manifest), so reverting cannot block the next higher seq.
+        agent_state.update_state("decision_last_failed_target", current_target)
         if (
             last_live_target
             and last_live_target != current_target
@@ -984,58 +1034,50 @@ def _reconcile_decision_status_locked(
 
         return _build_status_payload(
             state_name="failed",
-            target=failed_target,
+            target=current_target,
             live_seq=last_live_seq,
-            failed_seq=int(failed_seq) if failed_seq is not None else None,
+            failed_seq=current_seq,
             error=str(err_msg),
         )
 
     # 2. All managed decision pipelines live on current_target
-    if current_target and len(live_matching) == len(managed):
-        live_seqs = [st.get("live_seq") for st in live_matching if st.get("live_seq") is not None]
-        live_seq = int(live_seqs[0]) if live_seqs else current_seq
-        since_values = [
-            int(st["live_since_ms"])
-            for st in live_matching
-            if st.get("live_since_ms") is not None
-        ]
-        live_since = min(since_values) if since_values else None
+    if len(applies) == len(managed) and all(st["state"] == "live" for st in applies):
+        since_values = [st["live_since_ms"] for st in applies if st["live_since_ms"] is not None]
         agent_state.update_state("decision_last_live_target", current_target)
-        agent_state.update_state("decision_last_live_seq", live_seq)
+        agent_state.update_state("decision_last_live_seq", current_seq)
         agent_state.update_state("decision_last_failed_target", None)
-        if live_seq is not None:
-            recorded = int((agent_state.get_state() or {}).get("decision_highest_accepted_seq") or 0)
-            if live_seq > recorded:
-                agent_state.update_state("decision_highest_accepted_seq", live_seq)
         prune_old_releases(root, managed_live_targets=[current_target])
         return _build_status_payload(
             state_name="live",
             target=current_target,
-            live_seq=live_seq,
-            live_since_ms=live_since,
+            live_seq=current_seq,
+            live_since_ms=min(since_values) if since_values else None,
         )
 
-    # 3. Pending (leave current alone!)
-    if current_target and pending_reports:
-        first_pending = pending_reports[0]
-        p_seq = first_pending.get("pending_seq") or current_seq
-        p_err = first_pending.get("error")
-        reported_live = next(
-            (st.get("live_seq") for st in (live_matching + unmatched_live + pending_reports) if st.get("live_seq") is not None),
-            last_live_seq,
-        )
-        return _build_status_payload(
-            state_name="pending",
-            target=current_target,
-            live_seq=reported_live,
-            pending_seq=int(p_seq) if p_seq is not None else None,
-            error=str(p_err) if p_err else None,
-        )
-
+    # 3. Pending (leave current alone!): some pipeline has not confirmed current yet.
+    pending_err = next((st["error"] for st in applies if st["state"] != "live" and st["error"]), None)
+    stale_err = (
+        f"awaiting Logstash status for {current_target} (status for pipeline {stale[0]['pipeline_id']} "
+        f"still names {stale[0]['target']})"
+        if stale
+        else None
+    )
+    missing_err = f"waiting for pipeline status ({','.join(missing)})" if missing else None
+    p_err = pending_err or (invalid[0] if invalid else None) or stale_err or missing_err
+    reported_live = next(
+        (st["live_seq"] for st in applies + stale if st["live_seq"] is not None),
+        last_live_seq,
+    )
+    failed_seq = None
+    if last_failed_target and last_failed_target != current_target:
+        failed_seq = _manifest_seq_for_target(root, str(last_failed_target))
     return _build_status_payload(
-        state_name="no_release",
+        state_name="pending",
         target=current_target,
-        live_seq=None,
+        live_seq=reported_live,
+        pending_seq=current_seq,
+        failed_seq=failed_seq,
+        error=p_err,
     )
 
 

@@ -1827,7 +1827,10 @@ def update_pipelines(settings_path, pipeline_changes):
         pipeline_changes: {'set': {name: {lscl, pipeline_hash, settings, no_input, non_reloadable}}, 'delete': [name, ...]}
 
     Returns:
-        bool: True if successful, False otherwise
+        bool: True if nothing failed, False otherwise. Pipelines whose decision engine is
+        not installed yet are *deferred*, not failed: they are skipped, the call still
+        returns True (also when every pipeline was deferred), and their names are
+        available from pop_deferred_pipelines() so callers can hold the revision back.
     """
     try:
         import os
@@ -1873,8 +1876,11 @@ def update_pipelines(settings_path, pipeline_changes):
 
         if not pipelines_to_set and not pipelines_to_delete:
             if deferred_names:
+                # Deferral is not failure: nothing failed, the pipelines wait for their
+                # engine. Callers read the names via pop_deferred_pipelines() and hold
+                # the revision back; they must not roll back or abort on this.
                 logger.info("All requested pipeline changes deferred until decision engine installs")
-                return False
+                return True
             logger.info("No pipeline changes to apply")
             return False
 
@@ -2248,6 +2254,8 @@ def _apply_merged_plan(settings_path, plan, policy_res, snmp_res):
                 for name in snmp_res.get('pipeline_delete_names', []):
                     snmp_pl_state.pop(name, None)
                 for name, phash in (snmp_res.get('pipeline_set') or {}).items():
+                    if name in deferred_pipelines:
+                        continue  # not written yet; leave unrecorded so it is re-sent
                     snmp_pl_state[name] = phash
                 agent_state.update_state('snmp_pipelines', snmp_pl_state)
                 logger.info(
@@ -3085,10 +3093,13 @@ def apply_snmp_changes(settings_path, snmp_changes, plan=None):
         # --- Pipelines (written first so Logstash picks them up on restart) ---
         if pipelines_to_set or pipelines_to_delete:
             if update_pipelines(settings_path, pipeline_changes):
+                deferred = set(pop_deferred_pipelines())
                 snmp_pl_state = agent_state.get_state().get('snmp_pipelines', {})
                 for name in pipelines_to_delete:
                     snmp_pl_state.pop(name, None)
                 for name, data in pipelines_to_set.items():
+                    if name in deferred:
+                        continue  # not written yet; leave unrecorded so it is re-sent
                     snmp_pl_state[name] = data.get('pipeline_hash', '')
                 agent_state.update_state('snmp_pipelines', snmp_pl_state)
                 logger.info(
@@ -3096,6 +3107,7 @@ def apply_snmp_changes(settings_path, snmp_changes, plan=None):
                     f"{len(pipelines_to_delete)} delete"
                 )
             else:
+                pop_deferred_pipelines()
                 ok = False
                 logger.error("Failed to apply SNMP pipeline changes")
 

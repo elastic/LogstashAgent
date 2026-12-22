@@ -593,3 +593,305 @@ def test_poke_endpoint_auth_validation_and_wakes_worker():
     assert resp.status_code == 202
     assert resp.json() == {"accepted": True, "release_seq": 7}
     mock_trigger.assert_called_once_with(7)
+
+
+# ---------------------------------------------------------------------------
+# Review fixes: C1 (stale status), I1 (status trust + dir perms), I7 (deferral)
+# ---------------------------------------------------------------------------
+
+
+def _write_status(bundles_root: Path, pipeline_id: str, payload) -> None:
+    (bundles_root / "status").mkdir(parents=True, exist_ok=True)
+    body = payload if isinstance(payload, str) else json.dumps(payload)
+    (bundles_root / "status" / f"{pipeline_id}.json").write_text(body, encoding="utf-8")
+
+
+def test_stale_failed_status_after_first_release_fails_does_not_revert_fix(isolated_agent):
+    """C1: first release fails, fix arrives; the old failed report must not revert the fix."""
+    tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    priv, pub = _make_keypair()
+    decision_bundle.pin_signing_key_from_enrollment(pub)
+
+    tb1, _, eid = _build_signed_tarball(tmp_path / "r1.tar.gz", priv, seq=1)
+    rel1 = decision_bundle.verify_and_install_bundle(tb1, bundles_root)
+    _register_decision_pipeline(settings_dir, bundles_root, "p1", eid)
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "failed", "target": rel1, "failed_seq": 1, "error": "bad"})
+    assert decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)["state"] == "failed"
+    assert not (bundles_root / "current").exists()
+
+    # Logstash has not rewritten status yet: it still names rel1, current is gone.
+    idle = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert idle["state"] == "failed"
+    assert idle["target"] == rel1
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 1
+
+    tb2, _, _ = _build_signed_tarball(tmp_path / "r2.tar.gz", priv, seq=2, snap_bytes=b"# fixed")
+    rel2 = decision_bundle.verify_and_install_bundle(tb2, bundles_root)
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert os.path.islink(bundles_root / "current") and os.readlink(bundles_root / "current") == rel2
+    assert st["state"] == "pending"
+    assert st["target"] == rel2
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 2
+
+    # Poller catches up -> live on rel2; the next higher seq is still acceptable.
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "live", "target": rel2, "live_seq": 2, "live_since_ms": 5})
+    assert decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)["state"] == "live"
+    tb3, _, _ = _build_signed_tarball(tmp_path / "r3.tar.gz", priv, seq=3, snap_bytes=b"# fixed")
+    assert decision_bundle.verify_and_install_bundle(tb3, bundles_root).startswith("release_3_")
+
+
+def test_startup_refusal_of_current_is_failed_not_pending(isolated_agent):
+    """Fix review 2026-12-21: Logstash refusing current at startup reports no_release + failed_seq.
+
+    That names current, so it is a failure of current: the agent must record and act on it,
+    not report pending forever."""
+    tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    priv, pub = _make_keypair()
+    decision_bundle.pin_signing_key_from_enrollment(pub)
+
+    tb1, _, eid = _build_signed_tarball(tmp_path / "r1.tar.gz", priv, seq=1)
+    rel1 = decision_bundle.verify_and_install_bundle(tb1, bundles_root)
+    _register_decision_pipeline(settings_dir, bundles_root, "p1", eid)
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "no_release", "target": rel1,
+                                       "failed_seq": 1, "error": "conformance_mismatch v3: ast"})
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert st["state"] == "failed", st
+    assert agent_state.get_state()["decision_last_failed_target"] == rel1
+    assert not (bundles_root / "current").exists()
+
+    # A plain no_release (nothing refused) is still not a failure.
+    tb2, _, _ = _build_signed_tarball(tmp_path / "r2.tar.gz", priv, seq=2, snap_bytes=b"# fixed")
+    rel2 = decision_bundle.verify_and_install_bundle(tb2, bundles_root)
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "no_release", "target": rel2})
+    assert decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)["state"] != "failed"
+    assert os.readlink(bundles_root / "current") == rel2
+
+
+def test_stale_failed_status_for_n_plus_1_does_not_revert_n_plus_2(isolated_agent):
+    """C1: N live, N+1 fails, N+2 arrives before the poller rewrites status (with and without a reconcile between)."""
+    tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    priv, pub = _make_keypair()
+    decision_bundle.pin_signing_key_from_enrollment(pub)
+
+    tb1, _, eid = _build_signed_tarball(tmp_path / "r1.tar.gz", priv, seq=1)
+    rel1 = decision_bundle.verify_and_install_bundle(tb1, bundles_root)
+    _register_decision_pipeline(settings_dir, bundles_root, "p1", eid)
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "live", "target": rel1, "live_seq": 1, "live_since_ms": 1})
+    assert decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)["state"] == "live"
+
+    # (a) agent reverts N+1 first, then N+2 lands while status still says failed N+1
+    tb2, _, _ = _build_signed_tarball(tmp_path / "r2.tar.gz", priv, seq=2)
+    rel2 = decision_bundle.verify_and_install_bundle(tb2, bundles_root)
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "failed", "target": rel2, "live_seq": 1, "failed_seq": 2, "error": "conformance"})
+    assert decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)["state"] == "failed"
+    assert os.readlink(bundles_root / "current") == rel1
+    tb3, _, _ = _build_signed_tarball(tmp_path / "r3.tar.gz", priv, seq=3)
+    rel3 = decision_bundle.verify_and_install_bundle(tb3, bundles_root)
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert os.readlink(bundles_root / "current") == rel3
+    assert st["state"] == "pending"
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 3
+
+    # (b) N+1 fails but the agent never reconciled before N+2 was installed
+    tb4, _, _ = _build_signed_tarball(tmp_path / "r4.tar.gz", priv, seq=4)
+    rel4 = decision_bundle.verify_and_install_bundle(tb4, bundles_root)
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "failed", "target": rel4, "live_seq": 1, "failed_seq": 4, "error": "conformance"})
+    tb5, _, _ = _build_signed_tarball(tmp_path / "r5.tar.gz", priv, seq=5)
+    rel5 = decision_bundle.verify_and_install_bundle(tb5, bundles_root)
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert os.readlink(bundles_root / "current") == rel5
+    assert st["state"] == "pending"
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 5
+
+
+def test_status_for_release_superseded_within_one_interval_is_stale(isolated_agent):
+    """C1: N and N+1 published within one check-in interval; reports about N never act on N+1."""
+    tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    priv, pub = _make_keypair()
+    decision_bundle.pin_signing_key_from_enrollment(pub)
+
+    tb1, _, eid = _build_signed_tarball(tmp_path / "r1.tar.gz", priv, seq=1)
+    rel1 = decision_bundle.verify_and_install_bundle(tb1, bundles_root)
+    tb2, _, _ = _build_signed_tarball(tmp_path / "r2.tar.gz", priv, seq=2)
+    rel2 = decision_bundle.verify_and_install_bundle(tb2, bundles_root)
+    _register_decision_pipeline(settings_dir, bundles_root, "p1", eid)
+
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "failed", "target": rel1, "failed_seq": 1, "error": "x"})
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert os.readlink(bundles_root / "current") == rel2
+    assert st["state"] == "pending"
+
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "live", "target": rel1, "live_seq": 1, "live_since_ms": 1})
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert st["state"] == "pending"
+    assert agent_state.get_state().get("decision_last_live_target") is None
+    assert os.readlink(bundles_root / "current") == rel2
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 2
+
+
+def test_status_dir_is_not_world_writable(isolated_agent):
+    """I1: status/ must not be 0o777; owner + group (Logstash) only."""
+    tmp_path, _state_dir, _settings_dir, bundles_root = isolated_agent
+    priv, pub = _make_keypair()
+    decision_bundle.pin_signing_key_from_enrollment(pub)
+    # A pre-existing world-writable dir from an older agent must be tightened.
+    (bundles_root / "status").mkdir(parents=True, exist_ok=True)
+    os.chmod(bundles_root / "status", 0o777)
+    tb1, _, _ = _build_signed_tarball(tmp_path / "r1.tar.gz", priv, seq=1)
+    decision_bundle.verify_and_install_bundle(tb1, bundles_root)
+    mode = (bundles_root / "status").stat().st_mode
+    assert mode & 0o007 == 0, oct(mode)
+    assert mode & 0o770 == 0o770, oct(mode)
+
+
+def test_watermark_never_raised_from_status_file_numbers(isolated_agent):
+    """I1: failed_seq/live_seq written into status files never move the anti-replay watermark."""
+    tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    priv, pub = _make_keypair()
+    decision_bundle.pin_signing_key_from_enrollment(pub)
+    tb1, _, eid = _build_signed_tarball(tmp_path / "r1.tar.gz", priv, seq=1)
+    rel1 = decision_bundle.verify_and_install_bundle(tb1, bundles_root)
+    _register_decision_pipeline(settings_dir, bundles_root, "p1", eid)
+
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "live", "target": rel1, "live_seq": 1000, "live_since_ms": 1})
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert st["state"] == "live"
+    assert st["live_seq"] == 1
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 1
+
+    tb2, _, _ = _build_signed_tarball(tmp_path / "r2.tar.gz", priv, seq=2)
+    rel2 = decision_bundle.verify_and_install_bundle(tb2, bundles_root)
+    _write_status(bundles_root, "p1", {"pipeline_id": "p1", "state": "failed", "target": rel2, "live_seq": 1, "failed_seq": 500, "error": "x"})
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert st["state"] == "failed"
+    assert st["failed_seq"] == 2
+    assert os.readlink(bundles_root / "current") == rel1
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 2
+    tb3, _, _ = _build_signed_tarball(tmp_path / "r3.tar.gz", priv, seq=3)
+    assert decision_bundle.verify_and_install_bundle(tb3, bundles_root).startswith("release_3_")
+
+
+@pytest.mark.parametrize(
+    "label,payload",
+    [
+        ("failed_seq_not_int", {"state": "failed", "failed_seq": "abc"}),
+        ("failed_seq_huge", {"state": "failed", "failed_seq": 2**63 - 1}),
+        ("failed_seq_bool", {"state": "failed", "failed_seq": True}),
+        ("live_seq_negative", {"state": "live", "live_seq": -1}),
+        ("live_since_not_int", {"state": "live", "live_seq": 1, "live_since_ms": "soon"}),
+        ("unknown_state", {"state": "exploded"}),
+        ("target_traversal", {"state": "failed", "target": "../../etc", "failed_seq": 1}),
+        ("target_missing_dir", {"state": "failed", "target": "release_1_deadbeef", "failed_seq": 1}),
+        ("pipeline_id_mismatch", {"state": "failed", "pipeline_id": "other", "failed_seq": 1}),
+        ("error_not_string", {"state": "failed", "failed_seq": 1, "error": {"x": 1}}),
+        ("not_an_object", "[1, 2, 3]"),
+        ("not_json", "{not json"),
+    ],
+)
+def test_invalid_status_file_is_reported_and_ignored(isolated_agent, label, payload):
+    """I1: a malformed status file is reported as invalid and never raises or reverts."""
+    tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    priv, pub = _make_keypair()
+    decision_bundle.pin_signing_key_from_enrollment(pub)
+    tb1, _, eid = _build_signed_tarball(tmp_path / "r1.tar.gz", priv, seq=1)
+    rel1 = decision_bundle.verify_and_install_bundle(tb1, bundles_root)
+    _register_decision_pipeline(settings_dir, bundles_root, "p1", eid)
+    if isinstance(payload, dict):
+        payload = {"pipeline_id": "p1", "target": rel1, **payload}
+    _write_status(bundles_root, "p1", payload)
+
+    st = decision_bundle.reconcile_decision_status(bundles_root, settings_path=settings_dir)
+    assert st["state"] == "pending", st
+    assert "invalid status" in (st["error"] or ""), st
+    assert os.readlink(bundles_root / "current") == rel1
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 1
+
+    agent_state.update_state("api_key", "k")
+    agent_state.update_state("connection_id", 1)
+    agent_state.update_state("logstash_ui_url", "http://127.0.0.1:9")
+    with patch.object(decision_bundle, "_download_release_archive", side_effect=OSError("offline")):
+        synced = decision_bundle.sync_decision_release(5, bundles_root=bundles_root, settings_path=settings_dir)
+    assert os.readlink(bundles_root / "current") == rel1
+    assert agent_state.get_state()["decision_highest_accepted_seq"] == 1
+    assert synced["error"] == "offline"
+
+
+def _decision_only_plan(bundles_root: Path) -> dict:
+    return {
+        "keystore": {"set": {}, "delete": []},
+        "pipelines": {
+            "set": {
+                "decision_pipe": {
+                    "lscl": f'filter {{ ruby {{ path => "{bundles_root}/engine/abcdef012345/snapshot_route.rb" }} }}',
+                    "pipeline_hash": "h2",
+                    "settings": {},
+                },
+            },
+            "delete": [],
+        },
+    }
+
+
+def test_update_pipelines_all_deferred_is_not_failure(isolated_agent):
+    """I7: every pipeline deferred -> not a failure; deferred names are reported separately."""
+    _tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    plan = _decision_only_plan(bundles_root)
+    assert controller.update_pipelines(str(settings_dir), plan["pipelines"]) is True
+    assert controller.pop_deferred_pipelines() == ["decision_pipe"]
+    assert not (settings_dir / "conf.d" / "decision_pipe.conf").exists()
+
+
+def test_merged_plan_all_deferred_does_not_roll_back_runtime_upgrade(isolated_agent):
+    """I7: an in-progress runtime upgrade is not rolled back when the only pipeline is deferred."""
+    _tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    agent_state.update_state("revision_number", 4)
+    plan = _decision_only_plan(bundles_root)
+    prep = {"ok": True, "changed": True, "desired_binary": "/opt/ls-new/bin", "previous": {}, "source": "VERSION", "version": "9.5.0"}
+    policy_res = {"ran": True, "current_revision": 5, "files_updated": True, "requires_restart": False, "failed_operations": [], "aborted": False, "runtime_prep": prep}
+
+    with patch.object(controller, "rollback_runtime_upgrade", return_value=True) as rb, patch.object(
+        controller, "flip_runtime_env", return_value=True
+    ) as flip, patch.object(controller, "restart_logstash", return_value=True) as rst, patch.object(
+        controller, "finalize_runtime_upgrade", return_value=True
+    ):
+        controller._apply_merged_plan(str(settings_dir), plan, policy_res, None)
+
+    rb.assert_not_called()
+    flip.assert_called_once()
+    rst.assert_called_once()
+    last = agent_state.get_state()["last_policy_apply"]
+    assert "pipelines update failed" not in last["failed_operations"]
+    assert any("deferred: decision_pipe" in f for f in last["failed_operations"])
+    assert agent_state.get_state()["revision_number"] == 4  # still held back until the engine lands
+
+
+def test_merged_plan_real_pipeline_failure_still_rolls_back(isolated_agent):
+    """I7 guard: a genuine update_pipelines failure must still roll back the runtime upgrade."""
+    _tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    plan = _decision_only_plan(bundles_root)
+    prep = {"ok": True, "changed": True, "desired_binary": "/opt/ls-new/bin", "previous": {}, "source": "VERSION", "version": "9.5.0"}
+    policy_res = {"ran": True, "current_revision": 5, "files_updated": True, "requires_restart": False, "failed_operations": [], "aborted": False, "runtime_prep": prep}
+    with patch.object(controller, "update_pipelines", return_value=False), patch.object(
+        controller, "rollback_runtime_upgrade", return_value=True
+    ) as rb, patch.object(controller, "restart_logstash", return_value=True) as rst:
+        controller._apply_merged_plan(str(settings_dir), plan, policy_res, None)
+    rb.assert_called_once()
+    rst.assert_not_called()
+    assert "pipelines update failed" in agent_state.get_state()["last_policy_apply"]["failed_operations"]
+
+
+def test_merged_plan_does_not_record_deferred_snmp_pipeline_as_applied(isolated_agent):
+    """I7: a deferred SNMP pipeline must stay unrecorded so the next check-in re-sends it."""
+    _tmp_path, _state_dir, settings_dir, bundles_root = isolated_agent
+    plan = _decision_only_plan(bundles_root)
+    snmp_res = {
+        "ran": True,
+        "keystore_set_names": [],
+        "keystore_delete_names": [],
+        "keystore_skipped": False,
+        "pipeline_set": {"decision_pipe": "h2"},
+        "pipeline_delete_names": [],
+    }
+    with patch.object(controller, "restart_logstash", return_value=True):
+        controller._apply_merged_plan(str(settings_dir), plan, None, snmp_res)
+    assert "decision_pipe" not in (agent_state.get_state().get("snmp_pipelines") or {})
