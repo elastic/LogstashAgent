@@ -80,7 +80,20 @@ def _default_sans() -> tuple[list[str], list]:
 
     def add_dns(n: str) -> None:
         n = (n or "").strip()
-        if n and n not in names:
+        if not n:
+            return
+        try:
+            n.encode("ascii")
+        except UnicodeEncodeError:
+            try:
+                n = n.encode("idna").decode("ascii")
+            except UnicodeError:
+                return
+        try:
+            x509.DNSName(n)
+        except ValueError:
+            return
+        if n not in names:
             names.append(n)
 
     def add_ip(raw: str) -> None:

@@ -314,7 +314,8 @@ def compute_hash(content: str) -> str:
 
 
 def save_enrollment_config(api_key: str, logstash_ui_url: str, policy_id: int, connection_id: int, policy_config: dict,
-                           inbound_api_key: str | None = None):
+                           inbound_api_key: str | None = None,
+                           decision_signing_key: str | None = None):
     """
     Save enrollment configuration to state.json
 
@@ -326,8 +327,11 @@ def save_enrollment_config(api_key: str, logstash_ui_url: str, policy_id: int, c
         policy_config: Policy configuration containing paths and config files
         inbound_api_key: Key LogstashUI presents when calling this agent's API
             (older UIs omit it; it is then delivered on check-in)
+        decision_signing_key: Ed25519 public key PEM returned at enrollment
     """
     try:
+        from . import decision_bundle
+
         # Save enrollment data to state.json
         agent_state.update_state('enrolled', True)
         agent_state.update_state('logstash_ui_url', logstash_ui_url)
@@ -336,6 +340,9 @@ def save_enrollment_config(api_key: str, logstash_ui_url: str, policy_id: int, c
             agent_state.update_state('inbound_api_key', inbound_api_key)
         agent_state.update_state('policy_id', policy_id)
         agent_state.update_state('connection_id', connection_id)
+
+        # Reset decision release replay watermark and key before pinning new key
+        decision_bundle.pin_signing_key_from_enrollment(decision_signing_key)
 
         # Save paths
         agent_state.update_state('settings_path', policy_config.get('settings_path'))
@@ -437,14 +444,17 @@ def perform_enrollment(encoded_token: str, logstash_ui_url: str, agent_id: str):
 
         # Save enrollment configuration
         policy_config = result.get('policy_config', {}) or {}
-        save_enrollment_config(
-            api_key=result['api_key'],
-            logstash_ui_url=ui_url,
-            policy_id=result['policy_id'],
-            connection_id=result['connection_id'],
-            policy_config=policy_config,
-            inbound_api_key=result.get('inbound_api_key'),
-        )
+        save_kwargs = {
+            'api_key': result['api_key'],
+            'logstash_ui_url': ui_url,
+            'policy_id': result['policy_id'],
+            'connection_id': result['connection_id'],
+            'policy_config': policy_config,
+            'inbound_api_key': result.get('inbound_api_key'),
+        }
+        if 'decision_signing_key' in result:
+            save_kwargs['decision_signing_key'] = result.get('decision_signing_key')
+        save_enrollment_config(**save_kwargs)
 
         # Multi-instance (SIMULATE / MANAGED): materialize dirs/units
         setup_result = None
